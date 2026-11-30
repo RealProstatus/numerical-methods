@@ -28,8 +28,6 @@ CMatrix trapezoidal_integral(const vector<CMatrix>& samples, double dt, int N) {
 }
 
 // ------ Simpson's rule integration (4th order accuracy) ------
-// Нечётное число точек: чистый составной метод Симпсона 1/3.
-// Чётное число точек (>= 4): Симпсон 1/3 на [0 .. n-4] + Симпсон 3/8 на [n-4 .. n-1].
 CMatrix simpson_integral(const vector<CMatrix>& samples, double dt, int N) {
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(N);
     CMatrix result(elems, complexd(0.0, 0.0));
@@ -98,19 +96,16 @@ vector<CMatrix> cumulative_simpson_integral(const vector<CMatrix>& samples, doub
     const double c24 = dt / 24.0;
     const double c38 = 3.0 * dt / 8.0;
 
-    // Узел i = 1: левый кубический шаг 4-го порядка по узлам {0, 1, 2, 3}
     for (size_t k = 0; k < elems; ++k) {
         F[1][k] = (9.0 * samples[0][k] + 19.0 * samples[1][k] - 5.0 * samples[2][k] + samples[3][k]) * c24;
     }
 
-    // Чётные узлы i = 2, 4, ... — точный составной метод Симпсона 1/3
     for (int i = 2; i < M; i += 2) {
         for (size_t k = 0; k < elems; ++k) {
             F[i][k] = F[i - 2][k] + (samples[i - 2][k] + 4.0 * samples[i - 1][k] + samples[i][k]) * c3;
         }
     }
 
-    // Внутренние нечётные узлы i = 3, 5, ..., < M - 1 — центральный кубический шаг по {i-2, i-1, i, i+1}
     for (int i = 3; i < M - 1; i += 2) {
         for (size_t k = 0; k < elems; ++k) {
             F[i][k] = F[i - 1][k]
@@ -118,7 +113,6 @@ vector<CMatrix> cumulative_simpson_integral(const vector<CMatrix>& samples, doub
         }
     }
 
-    // Если M чётное (последний узел нечётный): правило Симпсона 3/8 на последних 3 интервалах
     if (M % 2 == 0) {
         const int last = M - 1;
         for (size_t k = 0; k < elems; ++k) {
@@ -135,30 +129,24 @@ vector<CMatrix> cumulative_simpson_integral(const vector<CMatrix>& samples, doub
 // =================== Classic Magnus up to 3 ==================
 // =============================================================
 
-CMatrix magnus_classic(double t0, double t1, double dt, int N,
-    const CMatrix& H0, const CMatrix& H_mod,
-    double eps0, double W, int max_order)
+CMatrix magnus_classic_from_samples(const vector<CMatrix>& A, double t0, double t1, int N, int max_order)
 {
     if (max_order < 1) max_order = 1;
     if (max_order > 3) max_order = 3;
 
-    vector<CMatrix> A = generate_samples(t0, t1, dt, N, H0, H_mod, eps0, W);
     const int M = static_cast<int>(A.size());
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(N);
     if (M < 2) return CMatrix(elems, complexd(0.0, 0.0));
 
-    // Фактический точный шаг сгенерированной сетки (защита от IEEE-754 некратности)
     const double actual_dt = (t1 - t0) / static_cast<double>(M - 1);
 
     if (max_order == 1) {
         return simpson_integral(A, actual_dt, N);
     }
 
-    // Omega_1(t) в каждом узле методом Симпсона
     vector<CMatrix> Omega1_hist = cumulative_simpson_integral(A, actual_dt, N);
     CMatrix Omega = mat_copy(Omega1_hist.back());
 
-    // Omega_2(t) = 0.5 * int [A(tau), Omega_1(tau)] dtau
     vector<CMatrix> Integrand2(M, CMatrix(elems, complexd(0.0, 0.0)));
     for (int i = 1; i < M; ++i) {
         Integrand2[i] = commutator(A[i], Omega1_hist[i], N);
@@ -171,7 +159,6 @@ CMatrix magnus_classic(double t0, double t1, double dt, int N,
         return Omega;
     }
 
-    // max_order >= 3: Omega_3 = int (0.5 * [A, Omega_2] - (1/12) * [Omega_1, [A, Omega_1]]) dtau
     vector<CMatrix> Omega2_hist = cumulative_simpson_integral(Integrand2, actual_dt, N);
     for (int i = 1; i < M; ++i) {
         mat_scale_inplace(Omega2_hist[i], N, complexd(0.5, 0.0));
@@ -192,8 +179,14 @@ CMatrix magnus_classic(double t0, double t1, double dt, int N,
     return Omega;
 }
 
-// ------ Целочисленная генерация равномерной сетки с точной фиксацией [t0, t1] ------
-// Модуляция: f(t) = eps0 * sin(W * t)
+CMatrix magnus_classic(double t0, double t1, double dt, int N,
+    const CMatrix& H0, const CMatrix& H_mod,
+    double eps0, double W, int max_order)
+{
+    vector<CMatrix> A = generate_samples(t0, t1, dt, N, H0, H_mod, eps0, W);
+    return magnus_classic_from_samples(A, t0, t1, N, max_order);
+}
+
 vector<CMatrix> generate_samples(double t0, double t1, double dt, int N,
     const CMatrix& H0, const CMatrix& H_mod,
     double eps0, double W)
@@ -212,10 +205,35 @@ vector<CMatrix> generate_samples(double t0, double t1, double dt, int N,
                        : (t0 + span * (static_cast<double>(i) / static_cast<double>(n_intervals)));
         const double f_t = eps0 * std::sin(W * t);
 
-        // A(t) = -i * (H0 + f(t) * H_mod)
         CMatrix A_t((size_t)N * N, complexd(0.0, 0.0));
         for (size_t k = 0; k < A_t.size(); ++k) {
             A_t[k] = complexd(0.0, -1.0) * (H0[k] + f_t * H_mod[k]);
+        }
+        samples.push_back(std::move(A_t));
+    }
+    return samples;
+}
+
+vector<CMatrix> generate_rabi_samples(double t0, double t1, int n_intervals, int N,
+    const CMatrix& H0, const CMatrix& Hx, const CMatrix& Hy, double W)
+{
+    if (n_intervals < 1) n_intervals = 1;
+    const double span = t1 - t0;
+    const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(N);
+
+    vector<CMatrix> samples;
+    samples.reserve(static_cast<size_t>(n_intervals) + 1);
+
+    for (int i = 0; i <= n_intervals; ++i) {
+        const double t = (i == 0) ? t0
+                       : (i == n_intervals) ? t1
+                       : (t0 + span * (static_cast<double>(i) / static_cast<double>(n_intervals)));
+        const double c = std::cos(W * t);
+        const double s = std::sin(W * t);
+
+        CMatrix A_t(elems, complexd(0.0, 0.0));
+        for (size_t k = 0; k < elems; ++k) {
+            A_t[k] = complexd(0.0, -1.0) * (H0[k] + c * Hx[k] + s * Hy[k]);
         }
         samples.push_back(std::move(A_t));
     }
