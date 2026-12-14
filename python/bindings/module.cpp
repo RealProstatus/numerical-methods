@@ -14,6 +14,8 @@ using CpuConstMatrix2D = nb::ndarray<const magnus::Complex, nb::ndim<2>, nb::c_c
 using CpuConstVec1D = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using GpuMatrix2D = nb::ndarray<magnus::Complex, nb::ndim<2>, nb::c_contig, nb::device::cuda>;
 using GpuConstMatrix2D = nb::ndarray<const magnus::Complex, nb::ndim<2>, nb::c_contig, nb::device::cuda>;
+using CpuConstTensor3D = nb::ndarray<const magnus::Complex, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
+using CpuConstDoubleTensor3D = nb::ndarray<const double, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 
 NB_MODULE(_magnus_py, m) {
     m.doc() = "C++ / Intel MKL / CUDA / MPI Magnus-Chebyshev Extension";
@@ -383,6 +385,117 @@ NB_MODULE(_magnus_py, m) {
 
             nb::gil_scoped_release release;
             magnus::propagate_general_gl_mkl(
+                dim, time_nodes.data(), time_nodes.shape(0),
+                a_ptr, opts, out_ptr
+            );
+        });
+
+    m.def("propagate_multichannel_gl_cpu", [](
+        CpuConstTensor3D H_ops,
+        CpuConstVec1D time_nodes,
+        CpuConstDoubleTensor3D f_gl,
+        const magnus::SolverOptions& opts,
+        CpuMatrix2D U_out
+        ) {
+            if (time_nodes.shape(0) < 2) {
+                throw std::invalid_argument("time_nodes must have at least 2 elements.");
+            }
+            if (H_ops.shape(0) < 1) {
+                throw std::invalid_argument("H_ops must have shape (K + 1, N, N) with K >= 0.");
+            }
+            const std::size_t steps = time_nodes.shape(0) - 1;
+            const std::size_t num_ops = H_ops.shape(0);
+            const std::size_t num_channels = num_ops - 1;
+            const std::size_t dim = U_out.shape(0);
+
+            if (H_ops.shape(1) != dim || H_ops.shape(2) != dim || U_out.shape(1) != dim) {
+                throw std::invalid_argument("H_ops and U_out dimensions mismatch: expected (K+1, N, N) and (N, N).");
+            }
+            if (f_gl.shape(0) != steps || f_gl.shape(1) != num_channels || f_gl.shape(2) != 3) {
+                throw std::invalid_argument("f_gl must have shape (steps, K, 3).");
+            }
+
+            const auto* h_ptr = reinterpret_cast<const magnus::Complex*>(H_ops.data());
+            auto* out_ptr = reinterpret_cast<magnus::Complex*>(U_out.data());
+
+            nb::gil_scoped_release release;
+            magnus::propagate_multichannel_gl_mkl(
+                dim, h_ptr, num_ops,
+                time_nodes.data(), time_nodes.shape(0),
+                f_gl.data(), opts, out_ptr
+            );
+        });
+
+    m.def("expm_cheb_cuda", [](
+        CpuConstMatrix2D A,
+        CpuMatrix2D out,
+        int degree
+        ) {
+            std::size_t N = A.shape(0);
+            if (A.shape(1) != N || out.shape(0) != N || out.shape(1) != N) {
+                throw nb::value_error("Input and output matrices must have shape (N, N).");
+            }
+            nb::gil_scoped_release release;
+            magnus::expm_cheb_cuda_raw(N, A.data(), out.data(), degree);
+        }, "A"_a, "out"_a, "degree"_a = 16);
+
+    m.def("propagate_multichannel_gl_cuda", [](
+        CpuConstTensor3D H_ops,
+        CpuConstVec1D time_nodes,
+        CpuConstDoubleTensor3D f_gl,
+        const magnus::SolverOptions& opts,
+        CpuMatrix2D U_out
+        ) {
+            if (time_nodes.shape(0) < 2) {
+                throw std::invalid_argument("time_nodes must have at least 2 elements.");
+            }
+            if (H_ops.shape(0) < 1) {
+                throw std::invalid_argument("H_ops must have shape (K + 1, N, N) with K >= 0.");
+            }
+            const std::size_t steps = time_nodes.shape(0) - 1;
+            const std::size_t num_ops = H_ops.shape(0);
+            const std::size_t num_channels = num_ops - 1;
+            const std::size_t dim = U_out.shape(0);
+
+            if (H_ops.shape(1) != dim || H_ops.shape(2) != dim || U_out.shape(1) != dim) {
+                throw std::invalid_argument("H_ops and U_out dimensions mismatch: expected (K+1, N, N) and (N, N).");
+            }
+            if (f_gl.shape(0) != steps || f_gl.shape(1) != num_channels || f_gl.shape(2) != 3) {
+                throw std::invalid_argument("f_gl must have shape (steps, K, 3).");
+            }
+
+            const auto* h_ptr = reinterpret_cast<const magnus::Complex*>(H_ops.data());
+            auto* out_ptr = reinterpret_cast<magnus::Complex*>(U_out.data());
+
+            nb::gil_scoped_release release;
+            magnus::propagate_multichannel_gl_cuda_raw(
+                dim, h_ptr, num_ops,
+                time_nodes.data(), time_nodes.shape(0),
+                f_gl.data(), opts, out_ptr
+            );
+        });
+
+    m.def("propagate_general_gl_cuda", [](
+        CpuConstVec1D time_nodes,
+        nb::ndarray<const magnus::Complex, nb::ndim<4>, nb::c_contig, nb::device::cpu> A_gl_nodes,
+        const magnus::SolverOptions& opts,
+        CpuMatrix2D U_out
+        ) {
+            if (time_nodes.shape(0) < 2) {
+                throw std::invalid_argument("time_nodes must have at least 2 elements.");
+            }
+            const std::size_t steps = time_nodes.shape(0) - 1;
+            const std::size_t dim = U_out.shape(0);
+            if (A_gl_nodes.shape(0) != steps || A_gl_nodes.shape(1) != 3 ||
+                A_gl_nodes.shape(2) != dim || A_gl_nodes.shape(3) != dim || U_out.shape(1) != dim) {
+                throw std::invalid_argument("A_gl_nodes must have shape (steps, 3, N, N) matching U_out (N, N).");
+            }
+
+            const auto* a_ptr = reinterpret_cast<const magnus::Complex*>(A_gl_nodes.data());
+            auto* out_ptr = reinterpret_cast<magnus::Complex*>(U_out.data());
+
+            nb::gil_scoped_release release;
+            magnus::propagate_general_gl_cuda_raw(
                 dim, time_nodes.data(), time_nodes.shape(0),
                 a_ptr, opts, out_ptr
             );

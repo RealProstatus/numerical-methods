@@ -23,6 +23,18 @@ def has_cuda_backend() -> bool:
 def has_mpi_backend() -> bool:
     return bool(_magnus_py.has_mpi_backend())
 
+def _should_use_cuda(
+    backend: str,
+    dim: int,
+    expm_method: str = "Chebyshev",
+    auto_min_n: int = 128,
+) -> bool:
+    if backend == "Cuda":
+        return True
+    if backend == "Auto":
+        return dim >= auto_min_n and has_cuda_backend() and expm_method == "Chebyshev"
+    return False
+
 
 def _build_options(
     magnus_method: str = "Formula314_6",
@@ -73,9 +85,13 @@ def expm_magnus(
     method: str = "Chebyshev",
     degree: int = 16,
     terms: int = 30,
+    backend: str = "Cpu",
 ) -> np.ndarray:
     A_c = np.ascontiguousarray(A, dtype=np.complex128)
     out = np.empty_like(A_c, order="C")
+    if _should_use_cuda(backend, A_c.shape[0], method):
+        _magnus_py.expm_cheb_cuda(A_c, out, int(degree))
+        return out
     enum_m = getattr(_magnus_py.ExpmMethod, method)
     param = terms if method == "Taylor" else degree
     _magnus_py.expm_cpu(A_c, out, enum_m, int(param))
@@ -141,7 +157,10 @@ def solve_magnus(
                 A_gl[s, q] = factor * np.asarray(H_func(float(t_gl[s, q])), dtype=np.complex128)
 
         U_out = np.empty((N, N), dtype=np.complex128, order="C")
-        _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_out)
+        if _should_use_cuda(backend, N, expm_method, auto_min_n=256):
+           _magnus_py.propagate_general_gl_cuda(t_nodes, A_gl, opts, U_out)
+        else:
+           _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_out)
         return U_out
 
     if H0 is None:
@@ -164,17 +183,22 @@ def solve_magnus(
 
     # === УРОВЕНЬ 2: Многоканальный гамильтониан H0 + sum_k f_k(t) H_k ===
     if channels is not None:
-        factor = -1j / float(hbar)
-        A_gl = np.broadcast_to((factor * H0_c)[None, None, :, :], (steps, 3, N, N)).copy()
-        for H_k, f_k in channels:
-            H_k_c = np.ascontiguousarray(H_k, dtype=np.complex128)
-            f_vals = evaluate_gl3_scalar(f_k, t_nodes)  # (steps, 3)
-            A_gl += (factor * f_vals[:, :, None, None]) * H_k_c[None, None, :, :]
+        ch_list = list(channels)
+        H_ops_list = [H0_c] + [np.ascontiguousarray(H_k, dtype=np.complex128) for H_k, _ in ch_list]
+        H_ops = np.ascontiguousarray(np.stack(H_ops_list, axis=0), dtype=np.complex128)
 
-        A_gl = np.ascontiguousarray(A_gl, dtype=np.complex128)
-        _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_out)
+        if len(ch_list) == 0:
+            f_gl = np.empty((steps, 0, 3), dtype=np.float64)
+        else:
+            f_list = [evaluate_gl3_scalar(f_k, t_nodes) for _, f_k in ch_list]  # каждый (steps, 3)
+            f_gl = np.ascontiguousarray(np.stack(f_list, axis=1), dtype=np.float64)  # (steps, K, 3)
+
+        if _should_use_cuda(backend, N, expm_method):
+            _magnus_py.propagate_multichannel_gl_cuda(H_ops, t_nodes, f_gl, opts, U_out)
+        else:
+            _magnus_py.propagate_multichannel_gl_cpu(H_ops, t_nodes, f_gl, opts, U_out)
         return U_out
-
+    
     H1_c = np.zeros_like(H0_c) if H1 is None else np.ascontiguousarray(H1, dtype=np.complex128)
 
     # === УРОВЕНЬ 1Б: Одноканальная произвольная модуляция f_mod(t) (CPU & CUDA) ===
@@ -184,7 +208,7 @@ def solve_magnus(
             if gl_vals is not None
             else evaluate_gl3_scalar(f_mod, t_nodes).ravel()
         )
-        if backend == "Cuda":
+        if _should_use_cuda(backend, N, expm_method):
             _magnus_py.propagate_cuda_gl3(H0_c, H1_c, t_nodes, gl_arr, opts, U_out)
         else:
             _magnus_py.propagate_cpu_zero_copy(H0_c, H1_c, t_nodes, gl_arr, False, 0.0, 0.0, opts, U_out)

@@ -473,6 +473,147 @@ namespace magnus {
         std::memcpy(U_out_ptr, U_total.data(), elems * sizeof(Complex));
     }
 
+    void propagate_multichannel_gl_mkl(
+        std::size_t dim,
+        const Complex* H_ops_ptr,
+        std::size_t num_ops,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const double* f_gl_ptr,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    ) {
+        if (num_time_nodes < 2) {
+            throw std::invalid_argument("time_nodes must contain at least 2 points.");
+        }
+        if (num_ops < 1) {
+            throw std::invalid_argument("H_ops must contain at least H0 (num_ops >= 1).");
+        }
+
+        const int N = static_cast<int>(dim);
+        const std::size_t steps = num_time_nodes - 1;
+        const std::size_t num_channels = num_ops - 1;
+        const std::size_t elems = dim * dim;
+        const double s15 = std::sqrt(15.0);
+        const double inv_hbar = 1.0 / opts.hbar;
+
+        const bool is_order2 = (opts.magnus_method == MagnusMethod::Classic2);
+        const bool is_order4 = (opts.magnus_method == MagnusMethod::Classic4 ||
+            opts.magnus_method == MagnusMethod::Acc4 ||
+            opts.magnus_method == MagnusMethod::Formula314_4);
+        const bool is_order6 = !is_order2 && !is_order4;
+
+        CMatrix U_total(elems, Complex(0.0, 0.0));
+        for (int i = 0; i < N; ++i) {
+            U_total[static_cast<std::size_t>(i) * N + i] = Complex(1.0, 0.0);
+        }
+        CMatrix U_next(elems, Complex(0.0, 0.0));
+
+        CMatrix alpha1(elems, Complex(0.0, 0.0));
+        CMatrix alpha2, alpha3, C1, C2, C3, R1, R2, inner, Omega;
+
+        if (!is_order2) {
+            alpha2.resize(elems);
+            alpha3.resize(elems);
+            C1.resize(elems);
+            Omega.resize(elems);
+        }
+        if (is_order6) {
+            C2.resize(elems);
+            C3.resize(elems);
+            R1.resize(elems);
+            R2.resize(elems);
+            inner.resize(elems);
+        }
+
+        const Complex* H0_ptr = H_ops_ptr;
+
+        for (std::size_t step = 0; step < steps; ++step) {
+            const double h = time_nodes[step + 1] - time_nodes[step];
+            const double* f_step = f_gl_ptr + step * num_channels * 3;
+
+            // 1. Инициализируем alpha1 = (-i/hbar) * h * H0 без копирования H0.
+            // Умножение (re + i*im) на (i * w) даёт (-w * im) + i * (w * re).
+            const double w0 = -h * inv_hbar;
+            for (std::size_t i = 0; i < elems; ++i) {
+                alpha1[i] = Complex(-w0 * H0_ptr[i].imag(), w0 * H0_ptr[i].real());
+            }
+
+            if (is_order2) {
+                for (std::size_t k = 0; k < num_channels; ++k) {
+                    const double fv2 = f_step[3 * k + 1];
+                    const double w1 = -(h * fv2) * inv_hbar;
+                    if (w1 == 0.0) continue;
+
+                    const Complex* Hk = H_ops_ptr + (k + 1) * elems;
+                    for (std::size_t i = 0; i < elems; ++i) {
+                        alpha1[i] += Complex(-w1 * Hk[i].imag(), w1 * Hk[i].real());
+                    }
+                }
+
+                CMatrix U_step = apply_expm(alpha1, N, opts);
+                matrix_ops::matmul(U_step, U_total, U_next, N);
+                U_total.swap(U_next);
+                continue;
+            }
+
+            // 2. Порядки 4 и 6: за один проход по каждой матрице H_k собираем alpha1, alpha2, alpha3
+            std::fill(alpha2.begin(), alpha2.end(), Complex(0.0, 0.0));
+            std::fill(alpha3.begin(), alpha3.end(), Complex(0.0, 0.0));
+
+            for (std::size_t k = 0; k < num_channels; ++k) {
+                const double fv1 = f_step[3 * k + 0];
+                const double fv2 = f_step[3 * k + 1];
+                const double fv3 = f_step[3 * k + 2];
+
+                const double w1 = -(h * fv2) * inv_hbar;
+                const double w2 = -(s15 * h / 3.0) * (fv3 - fv1) * inv_hbar;
+                const double w3 = -(10.0 * h / 3.0) * (fv3 - 2.0 * fv2 + fv1) * inv_hbar;
+
+                if (w1 == 0.0 && w2 == 0.0 && w3 == 0.0) continue;
+
+                const Complex* Hk = H_ops_ptr + (k + 1) * elems;
+                for (std::size_t i = 0; i < elems; ++i) {
+                    const double re = Hk[i].real();
+                    const double im = Hk[i].imag();
+                    alpha1[i] += Complex(-w1 * im, w1 * re);
+                    alpha2[i] += Complex(-w2 * im, w2 * re);
+                    alpha3[i] += Complex(-w3 * im, w3 * re);
+                }
+            }
+
+            // 3. Вложенная схема Магнуса-GL3 (Бланеса-Касаса-Роса)
+            // Omega^[4] = alpha1 + (1/12)*alpha3 - (1/12)*[alpha1, alpha2]
+            matrix_ops::commutator_inplace(alpha1, alpha2, C1, N);
+
+            std::memcpy(Omega.data(), alpha1.data(), elems * sizeof(Complex));
+            matrix_ops::mat_axpy(alpha3, Omega, N, Complex(1.0 / 12.0, 0.0));
+            matrix_ops::mat_axpy(C1, Omega, N, Complex(-1.0 / 12.0, 0.0));
+
+            if (is_order6) {
+                // Omega^[6] = Omega^[4] + (1/240)*[alpha2, alpha3 - C1]
+                //                       + (1/720)*[alpha1, [alpha1, 2*alpha3 + C1]]
+                std::memcpy(R1.data(), alpha3.data(), elems * sizeof(Complex));
+                matrix_ops::mat_axpy(C1, R1, N, Complex(-1.0, 0.0));
+                matrix_ops::commutator_inplace(alpha2, R1, C2, N);
+
+                std::memcpy(R2.data(), C1.data(), elems * sizeof(Complex));
+                matrix_ops::mat_axpy(alpha3, R2, N, Complex(2.0, 0.0));
+                matrix_ops::commutator_inplace(alpha1, R2, inner, N);
+                matrix_ops::commutator_inplace(alpha1, inner, C3, N);
+
+                matrix_ops::mat_axpy(C2, Omega, N, Complex(1.0 / 240.0, 0.0));
+                matrix_ops::mat_axpy(C3, Omega, N, Complex(1.0 / 720.0, 0.0));
+            }
+
+            CMatrix U_step = apply_expm(Omega, N, opts);
+            matrix_ops::matmul(U_step, U_total, U_next, N);
+            U_total.swap(U_next);
+        }
+
+        std::memcpy(U_out_ptr, U_total.data(), elems * sizeof(Complex));
+    }
+
     void propagate_cpu_raw(
         std::size_t dim,
         const Complex* H0_ptr,
@@ -733,6 +874,39 @@ namespace magnus {
 
     std::pair<std::size_t, std::size_t> get_cuda_mem_info_raw() {
         return { 0, 0 };
+    }
+
+    void expm_cheb_cuda_raw(
+        std::size_t /*dim*/,
+        const Complex* /*A_in*/,
+        Complex* /*expA_out*/,
+        int /*cheb_degree*/
+    ) {
+        throw std::runtime_error("CUDA backend is not available. Recompile with BUILD_SINGLE_GPU=ON.");
+    }
+
+    void propagate_multichannel_gl_cuda_raw(
+        std::size_t /*dim*/,
+        const Complex* /*H_ops_ptr*/,
+        std::size_t /*num_ops*/,
+        const double* /*time_nodes*/,
+        std::size_t /*num_time_nodes*/,
+        const double* /*f_gl_ptr*/,
+        const SolverOptions& /*opts*/,
+        Complex* /*U_out_ptr*/
+    ) {
+        throw std::runtime_error("CUDA backend is not available. Recompile with BUILD_SINGLE_GPU=ON.");
+    }
+
+    void propagate_general_gl_cuda_raw(
+        std::size_t /*dim*/,
+        const double* /*time_nodes*/,
+        std::size_t /*num_time_nodes*/,
+        const Complex* /*A_gl_nodes*/,
+        const SolverOptions& /*opts*/,
+        Complex* /*U_out_ptr*/
+    ) {
+        throw std::runtime_error("CUDA backend is not available. Recompile with BUILD_SINGLE_GPU=ON.");
     }
 
 } // namespace magnus

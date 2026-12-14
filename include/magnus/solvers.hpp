@@ -104,4 +104,42 @@ namespace magnus {
         Complex* U_out_ptr
     );
 
+    void propagate_multichannel_gl_mkl(
+        std::size_t dim,
+        const Complex* H_ops_ptr,
+        std::size_t num_ops,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const double* f_gl_ptr,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    );
+
+    void expm_cheb_cuda_raw(
+        std::size_t dim,
+        const Complex* A_in,
+        Complex* expA_out,
+        int cheb_degree
+    );
+
+    void propagate_multichannel_gl_cuda_raw(
+        std::size_t dim,
+        const Complex* H_ops_ptr,
+        std::size_t num_ops,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const double* f_gl_ptr,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    );
+
+    void propagate_general_gl_cuda_raw(
+        std::size_t dim,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const Complex* A_gl_nodes,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    );
+
 } // namespace magnus

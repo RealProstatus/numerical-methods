@@ -153,6 +153,16 @@ namespace magnus {
         return { free_b, total_b };
     }
 
+    namespace {
+        inline int magnus_method_order(MagnusMethod m) noexcept {
+            if (m == MagnusMethod::Classic2) return 2;
+            if (m == MagnusMethod::Classic4 ||
+                m == MagnusMethod::Acc4 ||
+                m == MagnusMethod::Formula314_4) return 4;
+            return 6;
+        }
+    } // namespace
+
     void propagate_cuda_gl3_raw(
         std::size_t dim,
         const Complex* H0_ptr,
@@ -216,9 +226,94 @@ namespace magnus {
         CMatrix h_H1(H1_ptr, H1_ptr + size);
         const int cheb_degree = (opts.chebyshev_degree > 0) ? opts.chebyshev_degree : 16;
 
-        cuda_optimized::MagnusChebyshevGPU gpu_solver(static_cast<int>(dim), h_H0, h_H1, opts.hbar);
+        const int order = magnus_method_order(opts.magnus_method);
+        cuda_optimized::MagnusChebyshevGPU gpu_solver(static_cast<int>(dim), h_H0, h_H1, opts.hbar, order);
         CMatrix U_res = gpu_solver.solve_coeffs(coeffs, cheb_degree);
         std::memcpy(U_out_ptr, U_res.data(), size * sizeof(Complex));
+    }
+
+    void expm_cheb_cuda_raw(
+        std::size_t dim,
+        const Complex* A_in,
+        Complex* expA_out,
+        int cheb_degree
+    ) {
+        if (dim == 0) {
+            throw std::invalid_argument("expm_cheb_cuda_raw: Matrix dimension cannot be 0.");
+        }
+        const int deg = (cheb_degree > 0) ? cheb_degree : 16;
+        cuda_optimized::GeneralMagnusChebyshevGPU solver(static_cast<int>(dim), true);
+        solver.compute_expm(
+            reinterpret_cast<const cuDoubleComplex*>(A_in),
+            deg,
+            reinterpret_cast<cuDoubleComplex*>(expA_out)
+        );
+    }
+
+    void propagate_multichannel_gl_cuda_raw(
+        std::size_t dim,
+        const Complex* H_ops_ptr,
+        std::size_t num_ops,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const double* f_gl_ptr,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    ) {
+        if (dim == 0) {
+            throw std::invalid_argument("propagate_multichannel_gl_cuda_raw: Matrix dimension cannot be 0.");
+        }
+        if (num_time_nodes < 2) {
+            throw std::invalid_argument("time_nodes must contain at least 2 points.");
+        }
+        if (num_ops < 1) {
+            throw std::invalid_argument("H_ops must contain at least H0 (num_ops >= 1).");
+        }
+
+        const int order = magnus_method_order(opts.magnus_method);
+        const int deg = (opts.chebyshev_degree > 0) ? opts.chebyshev_degree : 16;
+
+        cuda_optimized::GeneralMagnusChebyshevGPU solver(static_cast<int>(dim), false);
+        solver.solve_multichannel_gl(
+            reinterpret_cast<const cuDoubleComplex*>(H_ops_ptr),
+            num_ops,
+            time_nodes,
+            num_time_nodes,
+            f_gl_ptr,
+            opts.hbar,
+            order,
+            deg,
+            reinterpret_cast<cuDoubleComplex*>(U_out_ptr)
+        );
+    }
+
+    void propagate_general_gl_cuda_raw(
+        std::size_t dim,
+        const double* time_nodes,
+        std::size_t num_time_nodes,
+        const Complex* A_gl_nodes,
+        const SolverOptions& opts,
+        Complex* U_out_ptr
+    ) {
+        if (dim == 0) {
+            throw std::invalid_argument("propagate_general_gl_cuda_raw: Matrix dimension cannot be 0.");
+        }
+        if (num_time_nodes < 2) {
+            throw std::invalid_argument("time_nodes must contain at least 2 points.");
+        }
+
+        const int order = magnus_method_order(opts.magnus_method);
+        const int deg = (opts.chebyshev_degree > 0) ? opts.chebyshev_degree : 16;
+
+        cuda_optimized::GeneralMagnusChebyshevGPU solver(static_cast<int>(dim), false);
+        solver.solve_general_gl(
+            time_nodes,
+            num_time_nodes,
+            reinterpret_cast<const cuDoubleComplex*>(A_gl_nodes),
+            order,
+            deg,
+            reinterpret_cast<cuDoubleComplex*>(U_out_ptr)
+        );
     }
 
 } // namespace magnus

@@ -7,7 +7,7 @@ from qutip.solver.integrator import Integrator, IntegratorException
 from qutip.solver.sesolve import SESolver
 
 from . import _magnus_py
-from .solver import _build_options, expm_magnus, solve_magnus
+from .solver import _build_options, _should_use_cuda, evaluate_gl3_scalar, expm_magnus, solve_magnus
 
 _SQRT15 = math.sqrt(15.0)
 _GL3_C1 = 0.5 - _SQRT15 / 10.0
@@ -110,6 +110,7 @@ class MagnusChebyshevIntegrator(Integrator):
         self._y = None
         self._h_curr = 0.0
         self._H0 = None
+        self._H_ops = None
         self._channels = []
         self._use_oracle = False
 
@@ -131,6 +132,7 @@ class MagnusChebyshevIntegrator(Integrator):
     def _prepare(self) -> None:
         """Разбирает правую часть SESolver (rhs = -i * H) на каналы H0 + sum_k f_k(t) H_k."""
         self._H0 = None
+        self._H_ops = None
         self._channels = []
         self._use_oracle = False
         self._norms_ready = False
@@ -169,6 +171,12 @@ class MagnusChebyshevIntegrator(Integrator):
                 N = self._channels[0][0].shape[0]
                 H0_accum = np.zeros((N, N), dtype=np.complex128)
             self._H0 = H0_accum
+
+            if not self._use_oracle and len(self._channels) >= 2:
+                self._H_ops = np.ascontiguousarray(
+                    np.stack([self._H0] + [Hk for Hk, _ in self._channels], axis=0),
+                    dtype=np.complex128,
+                )
             
             if not self._use_oracle and len(self._channels) == 1:
                 self._harmonic_params = _detect_harmonic_cos(self._channels[0][1])
@@ -335,7 +343,7 @@ class MagnusChebyshevIntegrator(Integrator):
     def _build_adaptive_grid(self, t_start: float, t_target: float, order: int):
         """
         Строит неравномерную сетку time_nodes на [t_start, t_target] за O(1) скалярных операций
-        на шаг (без матричных умножений и expm) и возвращает готовые сэмплы в узлах GL3.
+        на шаг (без матричных умножений и expm) и возвращает готовые сэмплы в узлах GL3 (урезанная 3.14).
         """
         atol = float(self._options.get("atol", 1e-8))
         rtol = float(self._options.get("rtol", 1e-6))
@@ -371,7 +379,7 @@ class MagnusChebyshevIntegrator(Integrator):
             gl_rows: list[tuple[float, float, float]] = []
         elif mode == "multi":
             f_lefts = [fk(t_curr) for _, fk in self._channels]
-            mc_rows: list[list[tuple[float, float, float]]] = [[] for _ in self._channels]
+            mc_rows: list[list[tuple[float, float, float]]] = []
         else:
             A_left = np.ascontiguousarray(self.system(t_curr).full(), dtype=np.complex128)
             if self._h_curr <= 0.0:
@@ -437,8 +445,7 @@ class MagnusChebyshevIntegrator(Integrator):
                     gl_rows.append((fv1, fv2, fv3))
                     f_left = f_right
                 elif mode == "multi":
-                    for k in range(len(self._channels)):
-                        mc_rows[k].append(f_gl[k])
+                    mc_rows.append(f_gl)
                     f_lefts = f_rights
                 else:
                     oracle_rows.append((A1, A2, A3))
@@ -475,7 +482,7 @@ class MagnusChebyshevIntegrator(Integrator):
         if mode == "single":
             return t_arr, np.asarray(gl_rows, dtype=np.float64)
         if mode == "multi":
-            return t_arr, [np.asarray(rows, dtype=np.float64) for rows in mc_rows]
+            return t_arr, np.ascontiguousarray(np.asarray(mc_rows, dtype=np.float64))
         return t_arr, np.asarray(oracle_rows, dtype=np.complex128)
 
     def _compute_fixed_steps(self, t_target: float) -> int:
@@ -502,27 +509,13 @@ class MagnusChebyshevIntegrator(Integrator):
         )
 
         # Стационарный гамильтониан всегда точен за 1 шаг
-# Стационарный гамильтониан всегда точен за 1 матричную экспоненту exp(-i * dt * H0)
         if not self._use_oracle and len(self._channels) == 0:
-            if backend == "Cuda":
-                U_step = solve_magnus(
-                    H0=self._H0,
-                    t_start=self._t,
-                    t_final=t_target,
-                    steps=1,
-                    epsilon=0.0,
-                    omega=1.0,
-                    magnus_method=magnus_method,
-                    expm_method=expm_method,
-                    backend=backend,
-                    chebyshev_degree=chebyshev_degree,
-                )
-            else:
-                U_step = expm_magnus(
-                    (-1j * (t_target - self._t)) * self._H0,
-                    method=expm_method,
-                    degree=chebyshev_degree,
-                )
+            U_step = expm_magnus(
+                (-1j * (t_target - self._t)) * self._H0,
+                method=expm_method,
+                degree=chebyshev_degree,
+                backend=backend,
+            )
             self.total_steps += 1
         elif not use_adaptive:
             steps = self._compute_fixed_steps(t_target)
@@ -589,17 +582,21 @@ class MagnusChebyshevIntegrator(Integrator):
                         chebyshev_degree=chebyshev_degree,
                     )
             else:
-                U_step = solve_magnus(
-                    H0=self._H0,
-                    t_start=self._t,
-                    t_final=t_target,
-                    steps=steps,
-                    channels=self._channels,
+                opts = _build_options(
                     magnus_method=magnus_method,
                     expm_method=expm_method,
                     backend=backend,
                     chebyshev_degree=chebyshev_degree,
                 )
+                t_nodes = np.linspace(self._t, t_target, steps + 1, dtype=np.float64)
+                f_list = [evaluate_gl3_scalar(f_k, t_nodes) for _, f_k in self._channels]
+                f_gl = np.ascontiguousarray(np.stack(f_list, axis=1), dtype=np.float64)
+                N = self._H0.shape[0]
+                U_step = np.empty((N, N), dtype=np.complex128, order="C")
+                if _should_use_cuda(backend, N, expm_method):
+                    _magnus_py.propagate_multichannel_gl_cuda(self._H_ops, t_nodes, f_gl, opts, U_step)
+                else:
+                    _magnus_py.propagate_multichannel_gl_cpu(self._H_ops, t_nodes, f_gl, opts, U_step)
         else:
             order = _METHOD_ORDER.get(magnus_method, 6)
             self._ensure_error_norms(order)
@@ -615,12 +612,16 @@ class MagnusChebyshevIntegrator(Integrator):
                 A_gl = np.ascontiguousarray(payload, dtype=np.complex128)
                 N = A_gl.shape[2]
                 U_step = np.empty((N, N), dtype=np.complex128, order="C")
-                _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_step)
+                if _should_use_cuda(backend, N, expm_method, auto_min_n=256):
+                    _magnus_py.propagate_general_gl_cuda(t_nodes, A_gl, opts, U_step)
+                else:
+                    _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_step)
             elif len(self._channels) == 1:
                 H1_mat, _ = self._channels[0]
                 use_harm = bool(self._options.get("use_harmonic_core", True))
                 matched_harmonic = False
-                if use_harm and backend != "Cuda" and self._harmonic_params is not None:
+                use_cuda_1ch = _should_use_cuda(backend, self._H0.shape[0], expm_method)
+                if use_harm and not use_cuda_1ch and self._harmonic_params is not None:
                     h_eps, h_omega = self._harmonic_params
                     t_gl = (
                         t_nodes[:-1, None]
@@ -662,13 +663,11 @@ class MagnusChebyshevIntegrator(Integrator):
                     chebyshev_degree=chebyshev_degree,
                 )
                 N = self._H0.shape[0]
-                steps = t_nodes.size - 1
-                A_gl = np.broadcast_to((-1j * self._H0)[None, None, :, :], (steps, 3, N, N)).copy()
-                for (H_k, _), f_vals in zip(self._channels, payload):
-                    A_gl += (-1j * f_vals[:, :, None, None]) * H_k[None, None, :, :]
-                A_gl = np.ascontiguousarray(A_gl, dtype=np.complex128)
                 U_step = np.empty((N, N), dtype=np.complex128, order="C")
-                _magnus_py.propagate_general_gl_cpu(t_nodes, A_gl, opts, U_step)
+                if _should_use_cuda(backend, N, expm_method):
+                    _magnus_py.propagate_multichannel_gl_cuda(self._H_ops, t_nodes, payload, opts, U_step)
+                else:
+                    _magnus_py.propagate_multichannel_gl_cpu(self._H_ops, t_nodes, payload, opts, U_step)
 
         psi_vec = self._y.to_array()
         psi_next = U_step @ psi_vec
