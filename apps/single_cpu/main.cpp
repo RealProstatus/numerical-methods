@@ -912,6 +912,7 @@ int main() {
 #include <limits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <mkl.h>
 #include <omp.h>
 #include <clocale>
@@ -926,22 +927,27 @@ using namespace matrix_ops;
 namespace {
 
     // -------------------------------------------------------------------------
-    // Глобальные параметры эксперимента (Часть 1, аналитическая модель Раби)
+    // Глобальные параметры эксперимента (аналитическая модель Раби)
     // H(t) = H0 + cos(W * t) * Hx + sin(W * t) * Hy
     // -------------------------------------------------------------------------
     constexpr int N = 256;             // Четная размерность (128 блоков 2x2)
     constexpr int WARMUP_ITERS = 1;    // Прогревочные прогоны без замеров
     constexpr int NUM_ITERS = 4;       // Замеряемые итерации (берется минимум по времени)
-    constexpr double T_MAX = 0.1;      // Максимальный шаг dt = T_MAX / K
+    constexpr double T_MAX = 0.1;      // Отрезок [0, T_MAX] для Части 2 и макс. шаг Части 1
     constexpr double W = 2.0;          // Угловая частота модуляции (W * T_MAX = 0.2 рад)
 
-    // Внутреннее разбиение одного шага [0, dt] для Classic / Recursive
+    // Внутреннее разбиение одного шага [t0, t1] для Classic / Recursive
     // 12 подынтервалов Симпсона 1/3 -> квадратурная ошибка (~2.6e-10 при dt=0.1)
     // гарантированно ниже ошибки ряда Магнуса даже на 6-м порядке
     constexpr int INNER_SUB_DEFAULT = 12;
 
-    // 10 шагов с размахом 32x: dt от 0.1 до 0.003125
+    // Часть 1: 10 шагов с размахом 32x (dt от 0.1 до 0.003125)
     const vector<int> STEP_COUNTS = { 1, 2, 3, 4, 5, 8, 10, 16, 20, 32 };
+
+    // Часть 2 (Вариант А): степени двойки для устранения пилы scaling-and-squaring
+    // и плотная сетка порядков Чебышева в реальной рабочей зоне (alpha <= 1.0)
+    const vector<int> STEP_COUNTS_PART2 = { 1, 2, 4, 8, 16, 32 };
+    const vector<int> CHEB_ORDERS_PART2 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14 };
 
     // -------------------------------------------------------------------------
     // Описание 2x2 блока вращающейся модели Раби и плотной задачи
@@ -964,8 +970,8 @@ namespace {
         CMatrix H0;
         CMatrix Hx;
         CMatrix Hy;
-        vector<CMatrix> Omega_refs; // Точные аналитические Omega_exact(0, dt) для каждого K
-        CMatrix U_exact_max;        // Точный аналитический пропагатор U_exact(T_MAX) для [SANITY CHECK]
+        vector<CMatrix> Omega_refs; // Точные аналитические Omega_exact(0, dt) для Части 1
+        CMatrix U_exact_max;        // Точный аналитический пропагатор U_exact(T_MAX) для [SANITY CHECK] и Части 2
     };
 
     double max_element_abs(const CMatrix& mat) {
@@ -975,6 +981,34 @@ namespace {
             if (a > max_val) max_val = a;
         }
         return max_val;
+    }
+
+    // Точные целочисленные границы шага s in [0, num_steps - 1] на [0, T_MAX]
+    inline void step_bounds(int step_idx, int num_steps, double& t0, double& t1) {
+        t0 = (step_idx == 0)
+           ? 0.0
+           : T_MAX * (static_cast<double>(step_idx) / static_cast<double>(num_steps));
+        t1 = (step_idx + 1 == num_steps)
+           ? T_MAX
+           : T_MAX * (static_cast<double>(step_idx + 1) / static_cast<double>(num_steps));
+    }
+
+    // Вычисляет параметры scaling-and-squaring (s, alpha) точно так же, как ChebyshevExpm.cpp
+    void inspect_cheb_scaling(const CMatrix& Omega, int dim, int& out_s, double& out_alpha) {
+        const double norm = matrix_ops::mat_one_norm(Omega, dim);
+        if (norm < 1e-14) {
+            out_s = 0;
+            out_alpha = 0.0;
+            return;
+        }
+        int s = 0;
+        double scaled = norm;
+        while (scaled > 1.0) {
+            scaled *= 0.5;
+            ++s;
+        }
+        out_s = s;
+        out_alpha = scaled;
     }
 
     // Случайная унитарная матрица Q (двухпроходный модифицированный Грама-Шмидт -> ||Q^*Q - I|| ~ 1e-15)
@@ -1129,7 +1163,7 @@ namespace {
         vector<BenchmarkProblem> problems;
         problems.reserve(3);
 
-        // Задача 1: Хорошо обусловленная система (kappa(H0) ~ 15)
+        // Задача 1: Хорошо обусловленная система (kappa(H0) = 13)
         {
             vector<RabiBlock> blocks(num_blocks);
             for (int b = 0; b < num_blocks; ++b) {
@@ -1153,7 +1187,7 @@ namespace {
             problems.push_back(build_rabi_problem("2_Rabi_StrongNonComm", blocks, 202));
         }
 
-        // Задача 3: Жесткая система (разброс собственных значений H0 на 4 порядка, kappa ~ 10000)
+        // Задача 3: Жесткая система (разброс собственных значений H0 на 4 порядка, kappa ~ 14300)
         {
             vector<RabiBlock> blocks(num_blocks);
             const double s_min = 2.3e-3;
@@ -1161,7 +1195,7 @@ namespace {
             for (int b = 0; b < num_blocks; ++b) {
                 const double frac = static_cast<double>(b) / static_cast<double>(num_blocks - 1);
                 const double s = s_min * std::pow(s_max / s_min, frac);
-                blocks[b].E = 1.5 * s;                // E +/- w0/2 = 0.7*s .. 2.3*s (kappa ~ 14000)
+                blocks[b].E = 1.5 * s;                // E +/- w0/2 = 0.7*s .. 2.3*s
                 blocks[b].omega0 = 1.6 * s;           // макс w0 = 16.0
                 blocks[b].g = 0.75 * s;               // макс g = 7.5 -> max theta(0.1) ~ 1.10 < pi
             }
@@ -1300,23 +1334,269 @@ namespace {
              << w.problem << "\n";
     }
 
+    // -------------------------------------------------------------------------
+    // Часть 2 (Вариант А): 2D-сетка (K in 2^p, M) на [0, T_MAX] с раздельным
+    // замером Magnus (переиспользование Omegas[0..K-1] по всем M) и Chebyshev+Prop
+    // -------------------------------------------------------------------------
+    struct Part2Record {
+        string method;
+        int magnus_order = 0;
+        int num_steps = 1;
+        double dt = 0.0;
+        int cheb_order = 0;
+        string problem;
+        double global_error = 0.0;      // max |U_final(T_MAX) - U_exact(T_MAX)|
+        double unitarity_defect = 0.0;  // max |U_final^* U_final - I|
+        int cheb_s = 0;                 // Максимальное число squaring (s) по шагам
+        double cheb_alpha = 0.0;        // Средний масштабированный радиус alpha по шагам
+        uint64_t omega_flops = 0;       // FLOPs на K шагов Магнуса
+        uint64_t cheb_prop_flops = 0;   // FLOPs на K экспонент Чебышева + (K-1) matmul
+        uint64_t total_flops = 0;       // omega_flops + cheb_prop_flops
+        double omega_time_ms = 0.0;     // Мин. время K шагов Магнуса
+        double cheb_prop_time_ms = 0.0; // Мин. время K экспонент Чебышева + (K-1) matmul
+        double total_time_ms = 0.0;     // omega_time_ms + cheb_prop_time_ms
+        bool is_worst = false;
+
+        double total_gflops_per_sec() const {
+            return (total_time_ms > 0.0) ? (static_cast<double>(total_flops) * 1e-6 / total_time_ms) : 0.0;
+        }
+    };
+
+    CMatrix propagate_from_omegas(const vector<CMatrix>& omegas, int dim, int cheb_order) {
+        const int num_steps = static_cast<int>(omegas.size());
+        CMatrix U_curr;
+        CMatrix U_next;
+        if (num_steps > 1) {
+            U_next.resize(static_cast<size_t>(dim) * dim, complexd(0.0, 0.0));
+        }
+
+        for (int s = 0; s < num_steps; ++s) {
+            CMatrix E_s = matrix_ops::expm_cheb(omegas[s], dim, cheb_order);
+            if (s == 0) {
+                U_curr = std::move(E_s);
+            } else {
+                // Строго левое умножение: U(t_{s+1}) = exp(Omega_s) * U(t_s)
+                matrix_ops::matmul(E_s, U_curr, U_next, dim);
+                std::swap(U_curr, U_next);
+            }
+        }
+        return U_curr;
+    }
+
+    void run_part2_method_for_K(
+        const string& method_name,
+        int magnus_order,
+        int num_steps,
+        const vector<BenchmarkProblem>& problems,
+        const CMatrix& eye_N,
+        ofstream& csv,
+        const StepOmegaFn& omega_step_fn)
+    {
+        const size_t n_probs = problems.size();
+        const double dt = T_MAX / static_cast<double>(num_steps);
+
+        // ---------------------------------------------------------------------
+        // Фаза А: один раз для (method, K) строим и замеряем Omegas[0..K-1]
+        // ---------------------------------------------------------------------
+        vector<vector<CMatrix>> all_omegas(n_probs);
+        vector<uint64_t> omega_flops(n_probs, 0);
+        vector<double> omega_time_ms(n_probs, 0.0);
+        vector<int> cheb_s_max(n_probs, 0);
+        vector<double> cheb_alpha_avg(n_probs, 0.0);
+
+        volatile double sink_real = 0.0;
+
+        for (size_t i = 0; i < n_probs; ++i) {
+            const auto& prob = problems[i];
+            all_omegas[i].resize(static_cast<size_t>(num_steps));
+
+            // 1. Прогрев и сохранение готовых Omegas[0..K-1]
+            for (int w = 0; w < WARMUP_ITERS; ++w) {
+                for (int s = 0; s < num_steps; ++s) {
+                    double t0 = 0.0, t1 = 0.0;
+                    step_bounds(s, num_steps, t0, t1);
+                    all_omegas[i][s] = omega_step_fn(prob, t0, t1);
+                    sink_real += all_omegas[i][s][0].real();
+                }
+            }
+
+            // Диагностика scaling-and-squaring (вне FlopScope)
+            int max_s = 0;
+            double sum_alpha = 0.0;
+            for (int s = 0; s < num_steps; ++s) {
+                int step_s = 0;
+                double step_alpha = 0.0;
+                inspect_cheb_scaling(all_omegas[i][s], N, step_s, step_alpha);
+                if (step_s > max_s) max_s = step_s;
+                sum_alpha += step_alpha;
+            }
+            cheb_s_max[i] = max_s;
+            cheb_alpha_avg[i] = sum_alpha / static_cast<double>(num_steps);
+
+            // 2. NUM_ITERS замеров чистой генерации K матриц Omega -> минимум по времени
+            double min_om_ms = std::numeric_limits<double>::max();
+            uint64_t best_om_flops = 0;
+
+            for (int iter = 0; iter < NUM_ITERS; ++iter) {
+                profiling::FlopScope scope;
+                for (int s = 0; s < num_steps; ++s) {
+                    double t0 = 0.0, t1 = 0.0;
+                    step_bounds(s, num_steps, t0, t1);
+                    CMatrix om_iter = omega_step_fn(prob, t0, t1);
+                    sink_real += om_iter[0].real();
+                }
+                const double iter_ms = scope.elapsed_ms();
+                const uint64_t iter_flops = scope.flops();
+
+                if (iter_ms < min_om_ms) {
+                    min_om_ms = iter_ms;
+                    best_om_flops = iter_flops;
+                }
+            }
+
+            omega_time_ms[i] = min_om_ms;
+            omega_flops[i] = best_om_flops;
+        }
+
+        // ---------------------------------------------------------------------
+        // Фаза Б: прогон по всем порядкам Чебышева M с переиспользованием Omegas
+        // ---------------------------------------------------------------------
+        for (int M : CHEB_ORDERS_PART2) {
+            vector<Part2Record> runs;
+            runs.reserve(n_probs);
+
+            size_t worst_idx = 0;
+            double max_err = -1.0;
+
+            for (size_t i = 0; i < n_probs; ++i) {
+                const auto& prob = problems[i];
+                const auto& omegas = all_omegas[i];
+
+                // 1. Прогрев и получение U_final для оценки точности/унитарности
+                CMatrix U_final;
+                for (int w = 0; w < WARMUP_ITERS; ++w) {
+                    U_final = propagate_from_omegas(omegas, N, M);
+                    sink_real += U_final[0].real();
+                }
+
+                // 2. NUM_ITERS замеров (K экспонент Чебышева + K-1 умножений) -> минимум по времени
+                double min_cheb_ms = std::numeric_limits<double>::max();
+                uint64_t best_cheb_flops = 0;
+
+                for (int iter = 0; iter < NUM_ITERS; ++iter) {
+                    profiling::FlopScope scope;
+                    CMatrix U_iter = propagate_from_omegas(omegas, N, M);
+                    const double iter_ms = scope.elapsed_ms();
+                    const uint64_t iter_flops = scope.flops();
+                    sink_real += U_iter[0].real();
+
+                    if (iter_ms < min_cheb_ms) {
+                        min_cheb_ms = iter_ms;
+                        best_cheb_flops = iter_flops;
+                    }
+                }
+
+                // 3. Глобальная ошибка и дефект унитарности (вне FlopScope)
+                const double global_err = matrix_ops::max_element_diff(U_final, prob.U_exact_max, N);
+                CMatrix Uh = matrix_ops::dagger(U_final, N);
+                CMatrix UhU(static_cast<size_t>(N) * N, complexd(0.0, 0.0));
+                matrix_ops::matmul(Uh, U_final, UhU, N);
+                const double unit_defect = matrix_ops::max_element_diff(UhU, eye_N, N);
+
+                Part2Record rec;
+                rec.method = method_name;
+                rec.magnus_order = magnus_order;
+                rec.num_steps = num_steps;
+                rec.dt = dt;
+                rec.cheb_order = M;
+                rec.problem = prob.name;
+                rec.global_error = global_err;
+                rec.unitarity_defect = unit_defect;
+                rec.cheb_s = cheb_s_max[i];
+                rec.cheb_alpha = cheb_alpha_avg[i];
+                rec.omega_flops = omega_flops[i];
+                rec.cheb_prop_flops = best_cheb_flops;
+                rec.total_flops = omega_flops[i] + best_cheb_flops;
+                rec.omega_time_ms = omega_time_ms[i];
+                rec.cheb_prop_time_ms = min_cheb_ms;
+                rec.total_time_ms = omega_time_ms[i] + min_cheb_ms;
+
+                if (global_err > max_err) {
+                    max_err = global_err;
+                    worst_idx = i;
+                }
+                runs.push_back(std::move(rec));
+            }
+
+            runs[worst_idx].is_worst = true;
+
+            for (const auto& rec : runs) {
+                csv << rec.method << ","
+                    << rec.magnus_order << ","
+                    << rec.num_steps << ","
+                    << scientific << setprecision(6) << rec.dt << ","
+                    << rec.cheb_order << ","
+                    << rec.problem << ","
+                    << scientific << setprecision(16) << rec.global_error << ","
+                    << scientific << setprecision(16) << rec.unitarity_defect << ","
+                    << rec.cheb_s << ","
+                    << fixed << setprecision(6) << rec.cheb_alpha << ","
+                    << rec.omega_flops << ","
+                    << rec.cheb_prop_flops << ","
+                    << rec.total_flops << ","
+                    << fixed << setprecision(6) << rec.omega_time_ms << ","
+                    << fixed << setprecision(6) << rec.cheb_prop_time_ms << ","
+                    << fixed << setprecision(6) << rec.total_time_ms << ","
+                    << fixed << setprecision(3) << rec.total_gflops_per_sec() << ","
+                    << (rec.is_worst ? 1 : 0) << "\n";
+            }
+            csv.flush();
+
+            const auto& w = runs[worst_idx];
+            cout << left << setw(21) << w.method
+                 << setw(5) << w.num_steps
+                 << scientific << setprecision(3) << setw(11) << w.dt
+                 << setw(4) << w.cheb_order
+                 << setw(3) << w.cheb_s
+                 << fixed << setprecision(3) << setw(7) << w.cheb_alpha
+                 << scientific << setprecision(10) << setw(19) << w.global_error
+                 << defaultfloat << setw(15) << w.total_flops
+                 << fixed << setprecision(2) << setw(11) << w.total_time_ms
+                 << w.problem << "\n";
+        }
+
+        (void)sink_real;
+    }
+
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
     std::setlocale(LC_ALL, "Russian");
+
+    bool run_part1 = true;
+    bool run_part2 = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--part1-only") == 0) {
+            run_part1 = true;
+            run_part2 = false;
+        } else if (std::strcmp(argv[i], "--part2-only") == 0) {
+            run_part1 = false;
+            run_part2 = true;
+        }
+    }
 
     mkl_set_dynamic(0);
     omp_set_dynamic(0);
 
     cout << "================================================================================================================================\n";
-    cout << " EXPERIMENT (PART 1): Direct Omega(0, dt) vs EXACT Analytic Rabi Solution\n";
+    cout << " EXPERIMENT: Analytic Rabi Model — Part 1 Direct Omega(0, dt) & Part 2 (dt x M) on [0, "
+         << fixed << setprecision(3) << T_MAX << "]\n";
     cout << " H(t) = H0 + cos(W*t)*Hx + sin(W*t)*Hy, W = " << fixed << setprecision(2) << W
-         << ", dt in [" << scientific << setprecision(3) << (T_MAX / STEP_COUNTS.back())
-         << ", " << T_MAX << "] (N = " << N << ", WARMUP = " << WARMUP_ITERS
+         << " (N = " << N << ", WARMUP = " << WARMUP_ITERS
          << ", ITERS = " << NUM_ITERS << " [min time])\n";
     cout << "================================================================================================================================\n";
 
-    // 1. Генерация 3 аналитических задач Раби и эталонов Omega_exact(0, dt)
+    // 1. Генерация 3 аналитических задач Раби и эталонов Omega_exact(0, dt), U_exact(T_MAX)
     vector<BenchmarkProblem> problems = build_all_problems();
 
     // Строго 1 поток для честного замера FLOPs в PAPI
@@ -1363,8 +1643,8 @@ int main() {
         CMatrix U_num = utils::eye(N);
         CMatrix U_tmp(static_cast<size_t>(N) * N, complexd(0.0, 0.0));
         for (int s = 0; s < CHECK_STEPS; ++s) {
-            const double t0 = T_MAX * (static_cast<double>(s) / CHECK_STEPS);
-            const double t1 = (s + 1 == CHECK_STEPS) ? T_MAX : T_MAX * (static_cast<double>(s + 1) / CHECK_STEPS);
+            double t0 = 0.0, t1 = 0.0;
+            step_bounds(s, CHECK_STEPS, t0, t1);
             CMatrix Om = acc6_fn(p, t0, t1);
             CMatrix E_s = matrix_ops::expm_cheb(Om, N, 32);
             if (s == 0) {
@@ -1376,60 +1656,117 @@ int main() {
         }
         const double ode_err = matrix_ops::max_element_diff(U_num, p.U_exact_max, N);
 
+        int s0 = 0;
+        double a0 = 0.0;
+        inspect_cheb_scaling(p.Omega_refs[0], N, s0, a0);
+
         cout << "  " << left << setw(22) << p.name
              << " |Q*Q-I|=" << scientific << setprecision(2) << setw(9) << q_err
              << " |exp(Om)-U|=" << scientific << setprecision(2) << setw(9) << log_err
-             << " |ACC6x16-U|=" << scientific << setprecision(2) << ode_err << "\n";
+             << " |ACC6x16-U|=" << scientific << setprecision(2) << setw(9) << ode_err
+             << " Cheb(K=1): s=" << s0 << ", alpha=" << fixed << setprecision(3) << a0 << "\n";
     }
 
-    // 3. ЧАСТЬ 1: Прогон всех методов Магнуса по сетке dt
+    // -------------------------------------------------------------------------
+    // 3. ЧАСТЬ 1: Прогон всех методов Магнуса по сетке dt (один шаг [0, dt])
+    // -------------------------------------------------------------------------
     const string part1_csv_path = utils::results_path("experiment_part1_omega_dt_rabi.csv");
-    ofstream part1_csv(part1_csv_path);
-    part1_csv << "Method,Order,NumSteps,dt,Problem,LocalError,ErrorPerTime,ScaledErrorT,RelError,"
-              << "SingleStepFLOPs,EstTotalFLOPs,SingleStepTime_ms,GFLOPS_s,Is_Worst\n";
+    if (run_part1) {
+        ofstream part1_csv(part1_csv_path);
+        part1_csv << "Method,Order,NumSteps,dt,Problem,LocalError,ErrorPerTime,ScaledErrorT,RelError,"
+                  << "SingleStepFLOPs,EstTotalFLOPs,SingleStepTime_ms,GFLOPS_s,Is_Worst\n";
+
+        cout << "\n================================================================================================================================\n";
+        cout << " PART 1: Direct Omega(0, dt) Accuracy & Cost vs EXACT Analytic Reference (Console shows WORST-CASE only)\n";
+        cout << "================================================================================================================================\n";
+        cout << left << setw(12) << "Method"
+             << setw(5) << "Ord"
+             << setw(6) << "K"
+             << setw(12) << "dt"
+             << setw(21) << "Worst LocalError"
+             << setw(14) << "RelError"
+             << setw(14) << "FLOPs(1step)"
+             << setw(11) << "MinTime(ms)"
+             << setw(8) << "GFLOP/s"
+             << "Worst Matrix\n";
+        cout << "--------------------------------------------------------------------------------------------------------------------------------\n";
+
+        for (int k : {1, 2, 3}) {
+            auto fn = make_classic_fn(k);
+            for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
+                run_part1_config("Classic", k, d, problems, part1_csv, fn);
+            }
+        }
+
+        for (int k : {1, 4, 6}) {
+            auto fn = make_acc_fn(k);
+            for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
+                run_part1_config("ACC", k, d, problems, part1_csv, fn);
+            }
+        }
+
+        for (int k : {1, 2, 3, 4, 5, 6}) {
+            auto fn = make_recursive_fn(k);
+            for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
+                run_part1_config("Recursive", k, d, problems, part1_csv, fn);
+            }
+        }
+
+        part1_csv.close();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. ЧАСТЬ 2 (Вариант А): Полная эволюция [0, T_MAX] по 2D-сетке (K, M)
+    // -------------------------------------------------------------------------
+    const string part2_csv_path = utils::results_path("experiment_part2_step_dt_cheb_rabi.csv");
+    if (run_part2) {
+        ofstream part2_csv(part2_csv_path);
+        part2_csv << "Method,MagnusOrder,NumSteps,dt,ChebOrder,Problem,"
+                  << "GlobalError,UnitarityDefect,ChebS,ChebAlpha,"
+                  << "OmegaFLOPs,ChebPropFLOPs,TotalFLOPs,"
+                  << "OmegaTime_ms,ChebPropTime_ms,TotalTime_ms,TotalGFLOPS_s,Is_Worst\n";
+
+        cout << "\n================================================================================================================================\n";
+        cout << " PART 2 (Variant A): Full Propagation U(T_MAX) vs (dt=T_MAX/2^p, M) — Separate Magnus/Cheb Profiling (WORST-CASE)\n";
+        cout << "================================================================================================================================\n";
+        cout << left << setw(21) << "Method"
+             << setw(5) << "K"
+             << setw(11) << "dt"
+             << setw(4) << "M"
+             << setw(3) << "s"
+             << setw(7) << "alpha"
+             << setw(19) << "Worst GlobalError"
+             << setw(15) << "Total FLOPs"
+             << setw(11) << "Time (ms)"
+             << "Worst Matrix\n";
+        cout << "--------------------------------------------------------------------------------------------------------------------------------\n";
+
+        struct Part2MethodSpec {
+            string name;
+            int magnus_order;
+            StepOmegaFn omega_fn;
+        };
+
+        vector<Part2MethodSpec> part2_methods = {
+            { "ACC4+Chebyshev",       4, make_acc_fn(4) },
+            { "ACC6+Chebyshev",       6, make_acc_fn(6) },
+            { "Recursive4+Chebyshev", 4, make_recursive_fn(4) }
+        };
+
+        for (const auto& spec : part2_methods) {
+            for (int K : STEP_COUNTS_PART2) {
+                run_part2_method_for_K(spec.name, spec.magnus_order, K, problems, eye_N, part2_csv, spec.omega_fn);
+            }
+        }
+
+        part2_csv.close();
+    }
 
     cout << "\n================================================================================================================================\n";
-    cout << " PART 1: Direct Omega(0, dt) Accuracy & Cost vs EXACT Analytic Reference (Console shows WORST-CASE only)\n";
+    cout << "DONE. Datasets saved for Excel analysis:\n";
+    if (run_part1) cout << "  Part 1: " << part1_csv_path << "\n";
+    if (run_part2) cout << "  Part 2: " << part2_csv_path << "\n";
     cout << "================================================================================================================================\n";
-    cout << left << setw(12) << "Method"
-         << setw(5) << "Ord"
-         << setw(6) << "K"
-         << setw(12) << "dt"
-         << setw(21) << "Worst LocalError"
-         << setw(14) << "RelError"
-         << setw(14) << "FLOPs(1step)"
-         << setw(11) << "MinTime(ms)"
-         << setw(8) << "GFLOP/s"
-         << "Worst Matrix\n";
-    cout << "--------------------------------------------------------------------------------------------------------------------------------\n";
-
-    for (int k : {1, 2, 3}) {
-        auto fn = make_classic_fn(k);
-        for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
-            run_part1_config("Classic", k, d, problems, part1_csv, fn);
-        }
-    }
-
-    for (int k : {1, 4, 6}) {
-        auto fn = make_acc_fn(k);
-        for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
-            run_part1_config("ACC", k, d, problems, part1_csv, fn);
-        }
-    }
-
-    for (int k : {1, 2, 3, 4, 5, 6}) {
-        auto fn = make_recursive_fn(k);
-        for (size_t d = 0; d < STEP_COUNTS.size(); ++d) {
-            run_part1_config("Recursive", k, d, problems, part1_csv, fn);
-        }
-    }
-
-    part1_csv.close();
-
-    cout << "\n================================================================================================================================\n";
-    cout << "DONE. Part 1 dataset saved for Excel analysis:\n"
-         << "  " << part1_csv_path << "\n"
-         << "================================================================================================================================\n";
 
     return 0;
 }
